@@ -12,9 +12,9 @@
 # What this script does:
 #   1. Enables TCP BBR + FQ congestion control and RFC 4821 MTU probing
 #      (tcp_mtu_probing=1) to minimize cross-border packet loss and PMTUD blackholes.
-#   2. Installs persistent bidirectional TCP MSS clamping (<=1280 IPv4 / <=1220 IPv6,
-#      ceiling-only) so 4G/5G mobile hotspots (464XLAT/CLAT) never stall on AWS
-#      Jumbo Frame (MTU 9001) + Chrome Post-Quantum (~1850B) TLS ClientHellos.
+#   2. Installs persistent bidirectional TCP MSS clamping (<=1220 IPv4 / <=1220 IPv6,
+#      ceiling-only) so 4G/5G mobile hotspots (464XLAT/CLAT, +20B IPv6 translation overhead)
+#      never exceed RFC 8200 1280B IPv6 min MTU or stall on AWS Jumbo Frames (MTU 9001).
 #   3. Installs HAProxy and verifies reachability to your Fixed-Exit VPS
 #      (automatically preferring low-latency VPC private IP if reachable).
 #   4. Configures SNI-aware TCP relay on port 443 (with xver=0 native passthrough
@@ -52,14 +52,14 @@ LEGACY_SNI="${LEGACY_SNI:-d1.awsstatic.com}"
 ENABLE_SSH_RELAY="${ENABLE_SSH_RELAY:-false}"
 SSH_RELAY_PORT="${SSH_RELAY_PORT:-2222}"
 EXIT_SSH_PORT="${EXIT_SSH_PORT:-22}"
-TCP_MSS="${TCP_MSS:-1280}"
+TCP_MSS="${TCP_MSS:-1220}"
 TCP_MSS6="${TCP_MSS6:-1220}"
 HAPROXY_CFG="/etc/haproxy/haproxy.cfg"
 
 command -v apt >/dev/null 2>&1 || die "This script targets Debian/Ubuntu (apt not found)."
 
 # ----- 1. Enable TCP BBR + FQ + PMTUD Blackhole Probing ----------------------
-info "Enabling TCP BBR + FQ congestion control and TCP MTU probing..."
+info "Enabling TCP BBR + FQ congestion control, TCP MTU probing, and faster dead-flow cleanup..."
 grep -q "^net.core.default_qdisc=" /etc/sysctl.conf 2>/dev/null \
   || printf "\nnet.core.default_qdisc=fq\n" >> /etc/sysctl.conf
 grep -q "^net.ipv4.tcp_congestion_control=" /etc/sysctl.conf 2>/dev/null \
@@ -69,7 +69,12 @@ if ! grep -q "^net.ipv4.tcp_mtu_probing=" /etc/sysctl.conf 2>/dev/null; then
 else
   sed -i 's/^net\.ipv4\.tcp_mtu_probing=.*/net.ipv4.tcp_mtu_probing=1/' /etc/sysctl.conf
 fi
-sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
+if ! grep -q "^net.ipv4.tcp_retries2=" /etc/sysctl.conf 2>/dev/null; then
+  printf "net.ipv4.tcp_retries2=8\n" >> /etc/sysctl.conf
+else
+  sed -i 's/^net\.ipv4\.tcp_retries2=.*/net.ipv4.tcp_retries2=8/' /etc/sysctl.conf
+fi
+sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_retries2=8 >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
 ok "TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown), tcp_mtu_probing=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown)"
 
 # ----- 2. Configure Bidirectional TCP MSS Clamping (Hotspot/464XLAT Safe) ----
@@ -89,7 +94,7 @@ set -eu
 IPTABLES="${IPTABLES:-/usr/sbin/iptables}"
 IP6TABLES="${IP6TABLES:-/usr/sbin/ip6tables}"
 PORTS="${PORTS:-22,443,2222}"
-MSS4="${MSS4:-1280}"
+MSS4="${MSS4:-1220}"
 MSS6="${MSS6:-1220}"
 MIN4=$((MSS4 + 1))
 MIN6=$((MSS6 + 1))
@@ -223,6 +228,7 @@ defaults
     mode tcp
     option tcplog
     option dontlognull
+    option tcpka
     timeout connect 5s
     timeout client 1h
     timeout server 1h
@@ -230,6 +236,10 @@ defaults
 frontend reality_in
     bind *:${LISTEN_PORT}
     mode tcp
+EOF
+
+if [ -n "${LEGACY_PORT:-}" ] && [ "$LEGACY_PORT" != "0" ] && [ "$LEGACY_PORT" != "none" ]; then
+  cat >> "$HAPROXY_CFG" <<EOF
     tcp-request inspect-delay 2s
     tcp-request content accept if { req_ssl_hello_type 1 }
     use_backend reality_xhttp if { req.ssl_sni -i ${SNI} oidc.ap-northeast-1.amazonaws.com }
@@ -244,6 +254,15 @@ backend reality_legacy_vision
     mode tcp
     server reality_exit_vision ${EXIT_HOST}:${LEGACY_PORT}
 EOF
+else
+  cat >> "$HAPROXY_CFG" <<EOF
+    default_backend reality_xhttp
+
+backend reality_xhttp
+    mode tcp
+    server reality_exit_xhttp ${EXIT_HOST}:${EXIT_PORT}
+EOF
+fi
 
 if [ "$ENABLE_SSH_RELAY" = "true" ]; then
   cat >> "$HAPROXY_CFG" <<EOF

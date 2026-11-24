@@ -27,7 +27,7 @@ set -u
 
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 PROXY_PORT="${PROXY_PORT:-10808}"
-SERVICES=("Wi-Fi" "USB 10/100/1000 LAN" "Tailscale")
+EXCLUDE_SERVICES=("Thunderbolt Bridge")
 BYPASS=(
   "localhost" "127.0.0.1" "::1"
   "192.168.0.0/16" "10.0.0.0/8" "172.16.0.0/12" "100.64.0.0/10"
@@ -39,6 +39,25 @@ LOGFILE="$HOME/Library/Logs/v2ray-proxy-watchdog.log"
 PAUSE_FLAG="${PAUSE_FLAG:-$HOME/.local/state/v2ray-proxy-watchdog.pause}"
 
 log() { echo "[watchdog $(date '+%F %T')] $1" >> "$LOGFILE"; }
+
+is_excluded() {
+  local svc="$1" ex
+  for ex in "${EXCLUDE_SERVICES[@]}"; do
+    [[ "$svc" == "$ex" ]] && return 0
+  done
+  return 1
+}
+
+active_services() {
+  networksetup -listallnetworkservices 2>/dev/null \
+    | tail -n +2 \
+    | grep -v '^\*' \
+    | while IFS= read -r svc; do
+        [[ -n "$svc" ]] || continue
+        is_excluded "$svc" && continue
+        print -r -- "$svc"
+      done
+}
 
 service_proxy_ok() {
   local svc="$1"
@@ -63,7 +82,7 @@ restore_service_proxy() {
 
 while true; do
   if [[ ! -f "$PAUSE_FLAG" ]]; then
-    for svc in "${SERVICES[@]}"; do
+    active_services | while IFS= read -r svc; do
       if networksetup -getwebproxy "$svc" >/dev/null 2>&1; then
         if ! service_proxy_ok "$svc"; then
           restore_service_proxy "$svc"

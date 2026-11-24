@@ -14,9 +14,9 @@
 #
 # Key Anti-Blocking Hardening Built In:
 #   1. Enables TCP BBR + FQ congestion control and TCP MTU probing automatically.
-#   2. Configures persistent bidirectional TCP MSS clamping (<=1280 IPv4 / <=1220
+#   2. Configures persistent bidirectional TCP MSS clamping (<=1220 IPv4 / <=1220
 #      IPv6, ceiling-only) across SSH + REALITY ports so 4G/5G mobile hotspots
-#      (464XLAT/CLAT) never stall on AWS Jumbo Frame (MTU 9001) + Chrome PQ ClientHellos.
+#      (464XLAT/CLAT, +20B IPv6 translation overhead) stay within 1280B IPv6 min MTU.
 #   3. Defaults to an EC2-aligned regional camouflage target
 #      (cognito-idp.ap-northeast-1.amazonaws.com for AWS Tokyo, TLS 1.3 + HTTP/2)
 #      so passive DPI sees 100% EC2/ALB ASN+subnet consistency and active
@@ -41,7 +41,7 @@
 #   XHTTP_PATH       XHTTP transport path               (default: /v1/token)
 #   DEST             REALITY camouflage target host     (default: cognito-idp.ap-northeast-1.amazonaws.com)
 #   SNI              TLS SNI shown to the firewall      (default: same as DEST)
-#   TCP_MSS          IPv4 TCP MSS ceiling for hotspots  (default: 1280)
+#   TCP_MSS          IPv4 TCP MSS ceiling for hotspots  (default: 1220)
 #   TAG              Client profile name                (default: Reality-Relay-<ip>)
 # -------------------------------------------------------------------------
 
@@ -59,7 +59,7 @@ XHTTP_PORT="${XHTTP_PORT:-8444}"
 XHTTP_PATH="${XHTTP_PATH:-/v1/token}"
 DEST="${DEST:-cognito-idp.ap-northeast-1.amazonaws.com}"
 SNI="${SNI:-$DEST}"
-TCP_MSS="${TCP_MSS:-1280}"
+TCP_MSS="${TCP_MSS:-1220}"
 TCP_MSS6="${TCP_MSS6:-1220}"
 CONFIG_DIR="/usr/local/etc/xray"
 CONFIG_FILE="$CONFIG_DIR/config.json"
@@ -70,7 +70,7 @@ CLIENT_FILE="/root/reality-client.txt"
 command -v apt >/dev/null 2>&1 || die "This script targets Debian/Ubuntu (apt not found)."
 
 # ----- 1. Enable TCP BBR + FQ + PMTUD Blackhole Probing ----------------------
-info "Enabling TCP BBR + FQ congestion control and TCP MTU probing..."
+info "Enabling TCP BBR + FQ congestion control, TCP MTU probing, and faster dead-flow cleanup..."
 grep -q "^net.core.default_qdisc=" /etc/sysctl.conf 2>/dev/null \
   || printf "\nnet.core.default_qdisc=fq\n" >> /etc/sysctl.conf
 grep -q "^net.ipv4.tcp_congestion_control=" /etc/sysctl.conf 2>/dev/null \
@@ -80,7 +80,12 @@ if ! grep -q "^net.ipv4.tcp_mtu_probing=" /etc/sysctl.conf 2>/dev/null; then
 else
   sed -i 's/^net\.ipv4\.tcp_mtu_probing=.*/net.ipv4.tcp_mtu_probing=1/' /etc/sysctl.conf
 fi
-sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
+if ! grep -q "^net.ipv4.tcp_retries2=" /etc/sysctl.conf 2>/dev/null; then
+  printf "net.ipv4.tcp_retries2=8\n" >> /etc/sysctl.conf
+else
+  sed -i 's/^net\.ipv4\.tcp_retries2=.*/net.ipv4.tcp_retries2=8/' /etc/sysctl.conf
+fi
+sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_retries2=8 >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
 ok "TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown), tcp_mtu_probing=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown)"
 
 # ----- 1b. Configure Bidirectional TCP MSS Clamping (Hotspot/464XLAT Safe) ---
@@ -97,7 +102,7 @@ set -eu
 IPTABLES="${IPTABLES:-/usr/sbin/iptables}"
 IP6TABLES="${IP6TABLES:-/usr/sbin/ip6tables}"
 PORTS="${PORTS:-22,443,8443}"
-MSS4="${MSS4:-1280}"
+MSS4="${MSS4:-1220}"
 MSS6="${MSS6:-1220}"
 MIN4=$((MSS4 + 1))
 MIN6=$((MSS6 + 1))
