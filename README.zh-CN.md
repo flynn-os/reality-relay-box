@@ -68,7 +68,7 @@
 | **5. 客户端 10 秒机械心跳与断流直连泄漏** | 传统守护脚本每 10 秒跨墙 `curl` 一次（每天 8,640 次等间隔信标指纹）；且一旦代理故障就不恢复系统代理，导致浏览器与桌面 AI 客户端静默退回国内宽带直连，暴露真实国内 IP。 | [`client/macos/v2ray-proxy-watchdog.sh`](client/macos/v2ray-proxy-watchdog.sh) 与 [`client/linux/v2rayn-keepalive.sh`](client/linux/v2rayn-keepalive.sh) 采用 **零心跳（Zero-Beaconing）+ 失败关闭锁定（Fail-Closed Pinning）**：纯本地检查系统代理开关（0 网络流量），且即使 `10808` 故障也强制锁回本地代理端口，杜绝直连泄漏（可通过 `touch ~/.local/state/v2ray-proxy-watchdog.pause` 手动暂停）。 |
 | **6. 纯 Vision 高并发风暴、超长连接与分片特征** | 纯 `TCP + xtls-rprx-vision` 不做多路复用，浏览器/AI 多标签页并发时单国内 IP 会瞬间对单一非 CDN IP 发起上百条并发 TLS 握手（实测曾达 213 并发、28 小时 1.7 万次握手 + 17 小时不关的死连接），极易触发 GFW 统计阻断；误开 `finalmask` 分片更会破坏首包 SNI。 | 升级为 **`VLESS + XHTTP (mode: auto) + xmux`**：将几十路并发复用到 `1–2` 条标准 HTTP/2 连接（`maxConcurrency: "16-32"`），并通过 `hMaxRequestTimes: "600-900"` / `hMaxReusableSecs: "1800-3000"` 在后台周期性平滑轮换底层连接（上层不断流），彻底消除百路并发与 17 小时死连接指纹，同时禁用 TLS 分片并启用 **TCP BBR + FQ**。 |
 | **7. 手机热点 / 464XLAT 路径 MTU 黑洞（`-1ms` 卡死）** | AWS Nitro 网卡默认 `mtu 9001`，而现代 Chrome 后量子 `X25519MLKEM768` 使 `ClientHello` 达 `~1,850B`。切到 4G/5G 手机热点（IPv6 + 464XLAT 实际 MTU `1280~1380` 且丢弃 ICMP 分片差错）时，大包被静默黑洞丢弃，导致 `v2rayN` `-1ms`、SSH 卡死在 `KEX_ECDH_REPLY`。 | 双机内置持久化 `reality-tcp-mss.service`，对 `SYN`/`SYN-ACK` 做**双向只削峰不拔高**的 MSS 钳制（IPv4 `<=1280` / IPv6 `<=1220`）并开启 `net.ipv4.tcp_mtu_probing=1`，热更新零断流。 |
-| **8. 单一共享链路防泄漏、国产噪音分流与邮箱保底** | 拆成“仅 Claude 走代理”会瘫痪其他 AI/开发工具；用 `socks5://` 会泄漏 DNS；粗暴在 `pf`/`iptables` 封 Cloudflare/Google Anycast 段会误杀直连应用；而钉钉/音乐等国产后台长连接混进代理则会无谓放大海外并发基数（注意不能误把需走代理的国内邮箱如 `126` 一起放进直连）。 | 保持单一链路承载全部需代理工具，`ALL_PROXY=socks5h://127.0.0.1:10808` + `CLAUDE_CODE_PROXY_RESOLVES_HOSTS=1` + 系统代理失败关闭锁定；在系统代理 Bypass 与 `v2rayN` 白名单中摘除纯国产后台噪音（如钉钉、`music.163.com` 等），并在 `geosite:cn` **上方**显式配置特定邮箱域名（如 `126.com`/`126.net`/`127.net`/`yeah.net`）走 `proxy`。 |
+| **8. 单一共享链路、Node `fetch()` 防绕过与专用网段兜底阻断** | 拆成“仅 Claude 走代理”会瘫痪其他 AI/开发工具；用 `socks5://` 会泄漏 DNS；Node.js/Electron 后台裸 `fetch()` 默认无视 `HTTPS_PROXY` 和系统代理直连；粗暴封共享 Cloudflare/Google Anycast 段会误杀直连应用；而钉钉/音乐等国产后台长连接混进代理会无谓放大海外并发基数（注意保留需走代理的特定邮箱如 `126`）。 | 保持单一链路承载全部需代理工具，`ALL_PROXY=socks5h://127.0.0.1:10808` + `CLAUDE_CODE_PROXY_RESOLVES_HOSTS=1` + `NODE_USE_ENV_PROXY=1` + 系统代理失败关闭锁定；使用 [`harden-v2rayn-ai-rules.sh`](client/common/harden-v2rayn-ai-rules.sh) 将 Anthropic/OpenAI 核心域名置顶锁入 `proxy` 与远端 DoH；可选通过 [`pf-anti-leak.sh`](client/macos/pf-anti-leak.sh) / [`nftables-anti-leak.sh`](client/linux/nftables-anti-leak.sh) 仅阻断本机直连 **Anthropic 专属 ARIN AS399358 网段**（`160.79.104.0/23`、`153.61.224.0/22`、`2607:6bc0::/48`，零 Anycast 误杀）；摘除纯国产后台噪音并在 `geosite:cn` **上方**保留特定邮箱域名走 `proxy`。 |
 | **9. 小内存实例（512MB / 416MiB）OOM 免死保护** | 入门级 `$3.5~$5` 云主机可用物理内存常仅约 `416MiB`。SSH 登录触发 `landscape-sysinfo` 或 `journald` 日志暴涨时，Linux OOM-killer 极易直接强杀 `xray`，造成全线断流。 | `setup-exit.sh` 为 `xray` 与 `xray-xhttp` 注入 `OOMScoreAdjust=-900` 免死金牌，为 `xray-xhttp` 限制 `GOMEMLIMIT=48MiB`，限制 `journald` 内存（`16M`）并创建 `.hushlogin` 消除登录尖峰。 |
 | **10. 入口静态 IP 解耦轮换与自动洗 IP 兜底** | 手工在网页换 IP 慢且容易抽中他人刚弃用的被封“脏 IP”；硬编码入口 IP 还会牵连 SSH 配置。 | `vps-jump` 锚定固定出口 `203.0.113.20`，`vps-entry` 锚定入口 VPC 私网 `172.26.1.10`。配套 [`rotate-lightsail-ip.sh`](rotate-lightsail-ip.sh) 可在代理被封时直连 AWS API 自动申请新静态 IP、从国内实测 `:443` 确认非脏 IP（否则自动释放重试）、清理旧 IP（\$0 账单残留）并同步两端客户端。 |
 
@@ -135,13 +135,15 @@ sudo RELAY_PUBLIC_IP=198.51.100.10 bash setup-exit.sh
 
 1. 复制 `setup-exit.sh` 生成的 `vless://...` 链接（确认地址为入口机 `198.51.100.10:443`），导入 **v2rayN** 并设为活动服务器。
 2. **关键检查**：在 `v2rayN` *设置 → 参数设置 → Core 基础设置* 中，**取消勾选 `启用分片 (Enable Fragment)`**（Linux/macOS 修改后确保图形界面保存，避免 GUI 内存状态回写重新开启分片）。
-3. 在终端配置（如 `~/.zshrc` / `~/.zprofile`）及客户端环境中统一使用 **`socks5h://`**（强制由代理解析域名，严禁写成本地解析的 `socks5://`）：
+3. 在终端配置（如 `~/.zshrc` / `~/.zprofile`）及客户端环境中统一使用 **`socks5h://`**（强制由代理解析域名，严禁写成本地解析的 `socks5://`），并务必补充 **`NODE_USE_ENV_PROXY=1`**（使 Node.js ≥24 与 Electron 后台主进程的裸 `fetch()` / `https.get()` 遵守 `HTTP(S)_PROXY`，防止 ADE/CLI 工具静默从国内 IP 直连）：
 
    ```bash
    export HTTP_PROXY="http://127.0.0.1:10808"
    export HTTPS_PROXY="http://127.0.0.1:10808"
    export ALL_PROXY="socks5h://127.0.0.1:10808"
    export CLAUDE_CODE_PROXY_RESOLVES_HOSTS="1"
+   export NODE_USE_ENV_PROXY="1"
+   export DO_NOT_TRACK="1"
    ```
 
 4. **中性域名健康检查**（日常连通性自检一律透过 `127.0.0.1:10808` 访问 `gstatic.com` 与 `ip.me` 等中性地址，不要直连或用 AI 平台域名当探针）：
@@ -157,18 +159,25 @@ sudo RELAY_PUBLIC_IP=198.51.100.10 bash setup-exit.sh
 
 ## 5. 进阶加固：客户端常驻守护、失败关闭锁定与零暴露 SSH 跳板
 
-### 5.1 macOS 零心跳 + 失败关闭系统代理守护（`client/macos/`）
+### 5.1 macOS 零心跳守护、Launchd 环境变量与 PF 兜底防直连（`client/macos/`）
+- [`client/macos/set-v2ray-proxy-env.sh`](client/macos/set-v2ray-proxy-env.sh)：将 `HTTP(S)_PROXY`、`ALL_PROXY=socks5h://`、`NO_PROXY`、`CLAUDE_CODE_PROXY_RESOLVES_HOSTS=1`、`NODE_USE_ENV_PROXY=1` 与 `DO_NOT_TRACK=1` 注入 macOS Aqua `launchd` 用户域（`launchctl setenv`），确保 Dock/Finder 启动的 Electron ADE、IDE 与后台守护进程与终端享有同一套防泄漏环境变量；
 - [`client/macos/v2ray-keepalive.sh`](client/macos/v2ray-keepalive.sh)：当 `v2rayN` 意外退出或 `10808` 无监听时自动拉起；
-- [`client/macos/v2ray-proxy-watchdog.sh`](client/macos/v2ray-proxy-watchdog.sh)：每 10 秒做纯本地 `networksetup` 检查（0 网络流量，零跨墙心跳），一旦系统代理被其他软件清除或因进程异常关闭，**无条件将其锁定回 `127.0.0.1:10808`**（失败关闭，杜绝浏览器与桌面应用静默直连泄漏；如需临时手动切其他代理，执行 `touch ~/.local/state/v2ray-proxy-watchdog.pause` 暂停，`rm` 该文件即恢复）。
+- [`client/macos/v2ray-proxy-watchdog.sh`](client/macos/v2ray-proxy-watchdog.sh)：每 10 秒做纯本地 `networksetup` 检查（0 网络流量，零跨墙心跳），一旦系统代理被其他软件清除或因进程异常关闭，**无条件将其锁定回 `127.0.0.1:10808`**（失败关闭，杜绝浏览器与桌面应用静默直连泄漏；如需临时手动切其他代理，执行 `touch ~/.local/state/v2ray-proxy-watchdog.pause` 暂停，`rm` 该文件即恢复）；
+- [`client/macos/pf-anti-leak.sh`](client/macos/pf-anti-leak.sh)：可选内核级 macOS `pf` anchor（`sudo zsh client/macos/pf-anti-leak.sh apply`），仅拦截本机直连 **Anthropic 专属 ARIN AS399358 网段**（`160.79.104.0/23`、`153.61.224.0/22`、`2607:6bc0::/48`）。由于经代理的流量走 `127.0.0.1:10808` → 入口中转 `:443` 且该段非共享 Anycast，对国产直连应用零误杀，并可与 `v2rayN`/`xray` 无缝共存。
 
-### 5.2 Linux 开发机防断流 + 失败关闭系统代理守护（`client/linux/`）
-- [`client/linux/v2rayn-keepalive.sh`](client/linux/v2rayn-keepalive.sh)：基于本地内核 `ss -tlnH sport = :10808` 检测（零探测流量），内置 **活跃 AI 会话保护**（检测到活跃 Claude Code 会话时推迟破坏性重启，防止长任务中途 `ECONNRESET`）；同时在每次循环中以零网络流量将 GNOME `gsettings` 系统代理失败关闭锁定在 `127.0.0.1:10808`（保留自定义 `ignore-hosts`，同样支持通过 `~/.local/state/v2ray-proxy-watchdog.pause` 手动暂停）。
+### 5.2 Linux 开发机防断流守护与 `nftables` 兜底防直连（`client/linux/`）
+- [`client/linux/v2rayn-keepalive.sh`](client/linux/v2rayn-keepalive.sh)：基于本地内核 `ss -tlnH sport = :10808` 检测（零探测流量），内置 **活跃 AI 会话保护**（检测到活跃 Claude Code 会话时推迟破坏性重启，防止长任务中途 `ECONNRESET`）；同时在每次循环中以零网络流量将 GNOME `gsettings` 系统代理失败关闭锁定在 `127.0.0.1:10808`（保留自定义 `ignore-hosts`，同样支持通过 `~/.local/state/v2ray-proxy-watchdog.pause` 手动暂停）；
+- [`client/linux/nftables-anti-leak.sh`](client/linux/nftables-anti-leak.sh)：可选 Linux 内核级防泄漏脚本（`sudo bash client/linux/nftables-anti-leak.sh apply --persist`），在 `output` 钩子直接 `reject` 本机直连 Anthropic 专属 AS399358 网段（`160.79.104.0/23`、`153.61.224.0/22`、`2607:6bc0::/48`）的任何出站包——无需把 `xray` 拆到独立 UID，且可通过 `status` 的包计数器实时发现绕过代理的程序。
 
 ### 5.3 零公网暴露 SSH 跳板、VPC 级联与 `autossh` 反向隧道（`client/ssh/ssh-config.example`）
 按照 [`client/ssh/ssh-config.example`](client/ssh/ssh-config.example) 配置 `~/.ssh/config` 后，即可在第 1 节云防火墙彻底关闭公网 `22`/`2222`/`443(出口)`：
 - **`ssh vps-jump`（或 `ssh vps-exit`）**：经本地 `127.0.0.1:10808` 连接 `203.0.113.20:22`。在 AWS Lightsail 等 1:1 NAT 云网络中，出口机 Xray 出站拨号自身公网 IP `203.0.113.20:22` 会自回环命中云防火墙白名单 `203.0.113.20/32`，既对公网 `0.0.0.0/0` 100% 隐身，又避开了客户端 `v2rayN` 默认将 `127.0.0.1`、`172.26.x.x`（`geoip:private`）和 `*.internal`（`geosite:private`）分流为本地直连的陷阱！
 - **`ssh vps-entry`**：通过 `ProxyCommand ssh -W %h:%p -o BatchMode=yes vps-jump` 从出口机走 VPC 内网直达入口机 `172.26.1.10:22`。
 - **Linux `autossh` 反向隧道（`Host tunnel-vps`）**：注意在 Ubuntu/Debian 上 `/bin/nc.openbsd` 的 `-w <秒>` 参数是**空闲无数据超时（Idle Timeout）**，切勿在 `autossh -N -R` 的 `ProxyCommand` 中传 `-w`，否则空闲隧道会定时断开；应使用 SSH 自身的 `ConnectTimeout 20` 控制建连超时。
+
+### 5.4 AI 平台置顶规则与跨平台防泄漏自检（`client/common/`）
+- [`client/common/harden-v2rayn-ai-rules.sh`](client/common/harden-v2rayn-ai-rules.sh)：幂等将 Anthropic（`anthropic.com`、`claude.ai`、`claude.com`、`claudeusercontent.com`）与 OpenAI（`openai.com`、`chatgpt.com`、`oaistatic.com`、`oaiusercontent.com`）核心域名置顶写入 `v2rayN` 白名单 `guiNDB.db` 与 `binConfigs/config.json`（含远端 DoH DNS 规则），自动 `0600` 备份并执行 `xray run -test` 校验，默认不强杀运行中的 `xray` 进程（空闲时重载 `v2rayN` 即可生效）。
+- [`client/common/verify-proxy-hardening.sh`](client/common/verify-proxy-hardening.sh)：跨 macOS/Linux 的脱敏合规自检脚本，覆盖 `:10808` 回环监听、中性 `generate_204` 与固定出口比对、**Node ≥24 裸 `fetch()` 代理实测**、`launchctl`/`environment.d` 环境变量、系统代理锁定、禁分片及 AI 置顶路由核验。
 
 ---
 
